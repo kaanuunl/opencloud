@@ -99,6 +99,13 @@ type Blobstore interface {
 	Delete(node *Node) error
 }
 
+// SpaceBlobstore is a Blobstore that keeps the blobs of each space apart and can copy a blob
+// into another space, for moves across spaces. The copy must not change the original, nor a
+// blob the other space has already: then it returns errtypes.AlreadyExists.
+type SpaceBlobstore interface {
+	CopyToSpace(n *Node, spaceID string) error
+}
+
 type TimeManager interface {
 	// OverrideMTime overrides the mtime of the node, either on the node itself or in the given attributes, depending on the implementation
 	OverrideMtime(ctx context.Context, n *Node, attrs *Attributes, mtime time.Time) error
@@ -112,9 +119,6 @@ type TimeManager interface {
 	TMTime(ctx context.Context, n *Node) (time.Time, error)
 	// SetTMTime sets the tmtime of the node
 	SetTMTime(ctx context.Context, n *Node, tmtime *time.Time) error
-
-	// CTime returns the ctime of the node
-	CTime(ctx context.Context, n *Node) (time.Time, error)
 
 	// DTime returns the deletion time of the node
 	DTime(ctx context.Context, n *Node) (time.Time, error)
@@ -132,7 +136,7 @@ type Tree interface {
 	CreateDir(ctx context.Context, node *Node) (err error)
 	TouchFile(ctx context.Context, node *Node, markprocessing bool, mtime string) error
 	// CreateReference(ctx context.Context, node *Node, targetURI *url.URL) error
-	Move(ctx context.Context, oldNode *Node, newNode *Node) (err error)
+	Move(ctx context.Context, oldNode *Node, newNode *Node) (unshared []*provider.ResourceId, err error)
 	Delete(ctx context.Context, node *Node) (err error)
 
 	InitNewNode(ctx context.Context, n *Node, fsize uint64) (metadata.UnlockFunc, error)
@@ -156,6 +160,11 @@ type Tree interface {
 	DownloadRevision(ctx context.Context, n *Node, revisionKey string, rp *provider.ResourcePermissions, openReaderFunc func(md *provider.ResourceInfo) bool) (*provider.ResourceInfo, io.ReadCloser, error)
 
 	Propagate(ctx context.Context, node *Node, sizeDiff int64) (err error)
+
+	// Shutdown stops the background work of the tree, e.g. a watcher of changes on disk, so that it starts no new
+	// work, waiting at most until ctx is done. Work that is already running may still finish afterwards.
+	// Decomposedfs.Shutdown calls it.
+	Shutdown(ctx context.Context) error
 }
 
 // ValidateRevisionKey makes sure that revisionKey denotes a revision of n.
@@ -415,6 +424,14 @@ func LockAndReadNode(ctx context.Context, lu PathLookup, spaceID, nodeID, intern
 	subspan.End()
 	if err != nil {
 		return nil, nil, err
+	}
+
+	// Callers lock a node to read, modify and write its metadata. Drop its cache
+	// entry, because another process (e.g. 'opencloud posixfs scan') can have
+	// changed the metadata on disk without updating our cache. A spaceRoot
+	// passed in by the caller keeps its own node-level xattrs cache.
+	if err := lu.MetadataBackend().InvalidateCache(ctx, bn); err != nil {
+		appctx.GetLogger(ctx).Warn().Err(err).Str("spaceid", spaceID).Str("nodeid", nodeID).Msg("could not invalidate the metadata cache of a locked node")
 	}
 
 	n, err := readNode(ctx, lu, spaceID, nodeID, internalPath, canListDisabledSpace, spaceRoot, skipParentCheck, true)
@@ -1200,18 +1217,8 @@ func (n *Node) GetBlobSize(ctx context.Context) (treesize uint64, err error) {
 	return uint64(s), nil
 }
 
-// SetChecksum writes the checksum with the given checksum type to the extended attributes
-func (n *Node) SetChecksum(ctx context.Context, csType string, h hash.Hash) (err error) {
-	return n.SetXattr(ctx, prefixes.ChecksumPrefix+csType, h.Sum(nil))
-}
-
-// UnsetTempEtag removes the temporary etag attribute
-func (n *Node) UnsetTempEtag(ctx context.Context) (err error) {
-	return n.RemoveXattr(ctx, prefixes.TmpEtagAttr)
-}
-
 func isGrantExpired(g *provider.Grant) bool {
-	if g.Expiration == nil {
+	if g == nil || g.Expiration == nil {
 		return false
 	}
 	return time.Now().After(time.Unix(int64(g.Expiration.Seconds), int64(g.Expiration.Nanos)))
@@ -1284,8 +1291,11 @@ func (n *Node) ReadUserPermissions(ctx context.Context, u *userpb.User) (ap *pro
 			appctx.GetLogger(ctx).Error().Err(err).Str("spaceid", n.SpaceID).Str("nodeid", n.ID).Str("path", n.InternalPath()).Str("grant", grantees[i]).Interface("grantees", grantees).Msg("grant vanished from node after listing")
 			// continue with next segment
 		default:
-			appctx.GetLogger(ctx).Error().Err(err).Str("spaceid", n.SpaceID).Str("nodeid", n.ID).Str("path", n.InternalPath()).Str("grant", grantees[i]).Msg("error reading permissions")
-			// continue with next segment
+			// We cannot tell whether an unreadable grant is a denial, so fail
+			// closed. Returning the error would not deny anything: callers log it
+			// and continue with the next segment.
+			appctx.GetLogger(ctx).Error().Err(err).Str("spaceid", n.SpaceID).Str("nodeid", n.ID).Str("path", n.InternalPath()).Str("grant", grantees[i]).Msg("error reading permissions, denying access")
+			return NoPermissions(), true, nil
 		}
 	}
 
@@ -1568,10 +1578,16 @@ func (n *Node) ScanData(ctx context.Context) (scanned bool, virus string, scanti
 // reduce the used bytes by the old file size and then add the new size.
 // If overwrite is false oldSize will be ignored.
 var CheckQuota = func(ctx context.Context, spaceRoot *Node, overwrite bool, oldSize, newSize uint64) (quotaSufficient bool, err error) {
-	used, _ := spaceRoot.GetTreeSize(ctx)
 	if !enoughDiskSpace(spaceRoot.InternalPath(), newSize) {
 		return false, errtypes.InsufficientStorage("disk full")
 	}
+	return CheckSpaceQuota(ctx, spaceRoot, overwrite, oldSize, newSize)
+}
+
+// CheckSpaceQuota checks the quota of the space like CheckQuota, but not the free space on
+// the disk, for changes that take no new space on it, like a move.
+func CheckSpaceQuota(ctx context.Context, spaceRoot *Node, overwrite bool, oldSize, newSize uint64) (quotaSufficient bool, err error) {
+	used, _ := spaceRoot.GetTreeSize(ctx)
 	quotaByteStr, _ := spaceRoot.XattrString(ctx, prefixes.QuotaAttr)
 	switch quotaByteStr {
 	case "":

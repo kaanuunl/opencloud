@@ -154,28 +154,24 @@ func (c *coordinator) InitiateUpload(ctx context.Context, ref *provider.Referenc
 // new session.
 func (c *coordinator) populateSession(ctx context.Context, session Session, t *uploadTarget, uploadLength int64, metadata map[string]string) error {
 	session.SetMetadata("filename", t.name)
-	session.SetStorageValue("NodeName", t.name)
+	session.SetStorageValue(StorageKeyNodeName, t.name)
 	session.SetMetadata("dir", t.dir)
-	session.SetStorageValue("Dir", t.dir)
-	session.SetStorageValue("SpaceRoot", t.spaceID)
-	session.SetStorageValue("NodeParentId", t.parentID)
+	session.SetStorageValue(StorageKeyDir, t.dir)
+	session.SetStorageValue(StorageKeySpaceRoot, t.spaceID)
+	session.SetStorageValue(StorageKeyNodeParentID, t.parentID)
 
 	if t.exists {
-		session.SetStorageValue("NodeId", t.nodeID)
-		session.SetStorageValue("NodeExists", "true")
+		session.SetStorageValue(StorageKeyNodeID, t.nodeID)
+		session.SetStorageValue(StorageKeyNodeExists, "true")
 	} else {
 		// A new file has no id yet, and an empty one would resolve to the space root
 		// (lookup.go:191), so mint a placeholder TouchFile replaces.
-		session.SetStorageValue("NodeId", uuid.New().String())
+		session.SetStorageValue(StorageKeyNodeID, uuid.New().String())
 	}
 
-	if t.spaceOwner != nil {
-		session.SetStorageValue("SpaceOwnerOrManager", t.spaceOwner.GetOpaqueId())
-		session.SetStorageValue("SpaceOwnerIdp", t.spaceOwner.GetIdp())
-		session.SetStorageValue("SpaceOwnerType", utils.UserTypeToString(t.spaceOwner.GetType()))
-	}
+	setSpaceOwner(session, t.spaceOwner)
 	if t.chunkName != "" {
-		session.SetStorageValue("Chunk", t.chunkName)
+		session.SetStorageValue(StorageKeyChunk, t.chunkName)
 	}
 
 	// The ctx is gone by the time the bytes arrive, so record the actor now.
@@ -389,22 +385,23 @@ func (c *coordinator) touchNode(ctx context.Context, session Session) error {
 		Path: session.Filename(),
 	}
 	// PrepareUpload marks and propagates the node, so TouchFile need not.
-	_, err := c.fs.TouchFile(storage.ContextSkipTouchPropagation(ctx), pathRef, false, session.Metadata()["mtime"])
+	res, err := c.fs.TouchFile(storage.ContextSkipTouchPropagation(ctx), pathRef, false, session.Metadata()["mtime"])
 	if err == nil {
+		// decomposedfs, posix and the received OCM storage report the node they created
+		// together with the resolved space owner or manager, which spares us a stat.
+		if res != nil && res.ResourceID.GetOpaqueId() != "" && res.SpaceOwner != nil {
+			setTouchedNode(session, res.ResourceID, res.SpaceOwner)
+			return nil
+		}
 		// Not every driver reports the node it created, read it back.
 		var ri *provider.ResourceInfo
 		ri, err = c.fs.GetMD(ctx, pathRef, nil, nil)
 		if err == nil {
-			// Replaces the placeholder minted at initiate.
-			session.SetStorageValue("NodeId", ri.GetId().GetOpaqueId())
-			session.SetStorageValue("SpaceRoot", ri.GetId().GetSpaceId())
+			var owner *user.UserId
 			if ri.GetOwner() != nil {
-				if owner := c.spaceOwnerOrManager(ctx, ri.GetOwner(), ri.GetId().GetSpaceId()); owner != nil {
-					session.SetStorageValue("SpaceOwnerOrManager", owner.GetOpaqueId())
-					session.SetStorageValue("SpaceOwnerIdp", owner.GetIdp())
-					session.SetStorageValue("SpaceOwnerType", utils.UserTypeToString(owner.GetType()))
-				}
+				owner = c.spaceOwnerOrManager(ctx, ri.GetOwner(), ri.GetId().GetSpaceId())
 			}
+			setTouchedNode(session, ri.GetId(), owner)
 			return nil
 		}
 	}
@@ -414,6 +411,26 @@ func (c *coordinator) touchNode(ctx context.Context, session Session) error {
 		return errtypes.PreconditionFailed(err.Error())
 	}
 	return err
+}
+
+// setTouchedNode records the node touchNode created, replacing the placeholder minted at
+// initiate.
+func setTouchedNode(session Session, id *provider.ResourceId, owner *user.UserId) {
+	session.SetStorageValue(StorageKeyNodeID, id.GetOpaqueId())
+	session.SetStorageValue(StorageKeySpaceRoot, id.GetSpaceId())
+	setSpaceOwner(session, owner)
+}
+
+// setSpaceOwner records the owner of the space, or one of its managers, which
+// FileSession.SpaceOwner returns. Without an owner, it keeps the one recorded before.
+func setSpaceOwner(session Session, owner *user.UserId) {
+	if owner == nil {
+		return
+	}
+	session.SetStorageValue(StorageKeySpaceOwnerOrManager, owner.GetOpaqueId())
+	session.SetStorageValue(StorageKeySpaceOwnerIdp, owner.GetIdp())
+	session.SetStorageValue(StorageKeySpaceOwnerType, utils.UserTypeToString(owner.GetType()))
+	session.SetStorageValue(StorageKeySpaceOwnerTenantID, owner.GetTenantId())
 }
 
 // prepare has the driver write the node metadata, mark it as processing so clients
@@ -444,11 +461,7 @@ func (c *coordinator) prepare(ctx context.Context, session Session, info storage
 		return false, err
 	}
 
-	if prepared.SpaceOwner != nil {
-		session.SetStorageValue("SpaceOwnerOrManager", prepared.SpaceOwner.GetOpaqueId())
-		session.SetStorageValue("SpaceOwnerIdp", prepared.SpaceOwner.GetIdp())
-		session.SetStorageValue("SpaceOwnerType", utils.UserTypeToString(prepared.SpaceOwner.GetType()))
-	}
+	setSpaceOwner(session, prepared.SpaceOwner)
 	session.SetSizeDiff(prepared.SizeDiff)
 	session.SetVersionCreated(prepared.VersionCreated)
 	session.SetObsoleteBlobID(prepared.ObsoleteBlobID)

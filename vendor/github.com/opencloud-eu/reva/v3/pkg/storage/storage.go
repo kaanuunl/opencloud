@@ -34,6 +34,18 @@ type MoveResult struct {
 	SpaceOwner   *userpb.UserId
 	OldReference *provider.Reference
 	NewReference *provider.Reference
+	// UnsharedIDs are the nodes that lost their shares with the move, under their ids from before
+	UnsharedIDs []*provider.ResourceId
+	// UnsharedAt is when the move committed, the shares of UnsharedIDs created later are kept
+	UnsharedAt time.Time
+}
+
+// MoveReplacer defines the interface for FS implementations whose Move replaces an existing
+// destination when the context asks for it, see ctx.ContextSetMoveOverwrite. A Move of any
+// other FS must not be asked to.
+type MoveReplacer interface {
+	// ReplacesOnMove reports whether Move replaces an existing destination.
+	ReplacesOnMove() bool
 }
 
 type UploadChecksums struct {
@@ -318,9 +330,6 @@ type DeleteStorageSpaceResult struct {
 	FinalMembers map[string]provider.ResourcePermissions
 }
 
-// UnscopeFunc is a function that unscopes a user
-type UnscopeFunc func()
-
 // CapabilitiesOpaqueKey is the StorageSpace/ProviderInfo Opaque key under which
 // a provider's Capabilities are carried as JSON up to the OCS capabilities handler.
 const CapabilitiesOpaqueKey = "storage-capabilities"
@@ -369,10 +378,4 @@ type Registry interface {
 	GetProvider(ctx context.Context, space *provider.StorageSpace) (*registry.ProviderInfo, error)
 	// ListProviders returns the storage providers that match the given filter
 	ListProviders(ctx context.Context, filters map[string]string) ([]*registry.ProviderInfo, error)
-}
-
-// PathWrapper is the interface to implement for path transformations
-type PathWrapper interface {
-	Unwrap(ctx context.Context, rp string) (string, error)
-	Wrap(ctx context.Context, rp string) (string, error)
 }

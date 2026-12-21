@@ -30,7 +30,9 @@ import (
 	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/net"
 	"github.com/opencloud-eu/reva/v3/internal/http/services/owncloud/ocdav/spacelookup"
 	"github.com/opencloud-eu/reva/v3/pkg/appctx"
+	ctxpkg "github.com/opencloud-eu/reva/v3/pkg/ctx"
 	"github.com/opencloud-eu/reva/v3/pkg/errtypes"
+	"github.com/opencloud-eu/reva/v3/pkg/logsafe"
 	rstatus "github.com/opencloud-eu/reva/v3/pkg/rgrpc/status"
 	"github.com/opencloud-eu/reva/v3/pkg/rhttp/router"
 	"github.com/opencloud-eu/reva/v3/pkg/storagespace"
@@ -76,11 +78,11 @@ func (s *svc) handlePathMove(w http.ResponseWriter, r *http.Request, ns string) 
 
 	dstPath = path.Join(ns, dstPath)
 
-	sublog := appctx.GetLogger(ctx).With().Str("src", srcPath).Str("dst", dstPath).Logger()
+	sublog := appctx.GetLogger(ctx).With().Str("src", logsafe.Path(srcPath)).Str("dst", logsafe.Path(dstPath)).Logger()
 
 	srcSpace, status, err := spacelookup.LookUpStorageSpaceForPath(ctx, s.gatewaySelector, srcPath)
 	if err != nil {
-		sublog.Error().Err(err).Str("path", srcPath).Msg("failed to look up source storage space")
+		sublog.Error().Err(err).Str("path", logsafe.Path(srcPath)).Msg("failed to look up source storage space")
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -90,7 +92,7 @@ func (s *svc) handlePathMove(w http.ResponseWriter, r *http.Request, ns string) 
 	}
 	dstSpace, status, err := spacelookup.LookUpStorageSpaceForPath(ctx, s.gatewaySelector, dstPath)
 	if err != nil {
-		sublog.Error().Err(err).Str("path", dstPath).Msg("failed to look up destination storage space")
+		sublog.Error().Err(err).Str("path", logsafe.Path(dstPath)).Msg("failed to look up destination storage space")
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -248,6 +250,7 @@ func (s *svc) handleMove(ctx context.Context, w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	replacing := false
 	successCode := http.StatusCreated // 201 if new resource was created, see https://tools.ietf.org/html/rfc4918#section-9.9.4
 	if dstStatRes.Status.Code == rpc.Code_CODE_OK {
 		successCode = http.StatusNoContent // 204 if target already existed, see https://tools.ietf.org/html/rfc4918#section-9.9.4
@@ -262,27 +265,7 @@ func (s *svc) handleMove(ctx context.Context, w http.ResponseWriter, r *http.Req
 			w.WriteHeader(http.StatusPreconditionFailed) // 412, see https://tools.ietf.org/html/rfc4918#section-9.9.4
 			return
 		}
-		// the storage rejects moves across spaces, so fail before the existing tree gets deleted
-		if isCrossSpaceOverwrite(srcStatRes.GetInfo().GetId(), dstStatRes.GetInfo().GetId()) {
-			log.Debug().Interface("src", src).Interface("dst", dst).Msg("cross storage move")
-			w.WriteHeader(http.StatusBadGateway)
-			b, err := errors.Marshal(http.StatusBadGateway, "cross storage moves are not supported, use copy instead", "", "")
-			errors.HandleWebdavError(&log, w, b, err)
-			return
-		}
-		// delete existing tree
-		delReq := &provider.DeleteRequest{Ref: dst}
-		delRes, err := client.Delete(ctx, delReq)
-		if err != nil {
-			log.Error().Err(err).Msg("error sending grpc delete request")
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-
-		if delRes.Status.Code != rpc.Code_CODE_OK && delRes.Status.Code != rpc.Code_CODE_NOT_FOUND {
-			errors.HandleErrorStatus(&log, w, delRes.Status)
-			return
-		}
+		replacing = true
 	} else {
 		// check if an intermediate path / the parent exists
 		intStatReq := &provider.StatRequest{Ref: &provider.Reference{
@@ -307,6 +290,7 @@ func (s *svc) handleMove(ctx context.Context, w http.ResponseWriter, r *http.Req
 		}
 		// TODO what if intermediate is a file?
 	}
+	existing := &provider.Reference{ResourceId: dst.GetResourceId(), Path: dst.GetPath()}
 	// resolve the destination path
 	if dst.Path == "." {
 		dst.Path = utils.MakeRelativePath(dstStatRes.GetInfo().GetName())
@@ -317,11 +301,42 @@ func (s *svc) handleMove(ctx context.Context, w http.ResponseWriter, r *http.Req
 		Destination: dst,
 		LockId:      requestLock(r),
 	}
+	if replacing {
+		mReq.Opaque = utils.AppendPlainToOpaque(nil, ctxpkg.MoveOverwriteOpaqueKey, "true")
+	}
 	mRes, err := client.Move(ctx, mReq)
 	if err != nil {
 		log.Error().Err(err).Msg("error sending move grpc request")
 		w.WriteHeader(http.StatusInternalServerError)
 		return
+	}
+
+	if replacing && mRes.GetStatus().GetCode() == rpc.Code_CODE_ALREADY_EXISTS {
+		if isCrossSpaceOverwrite(srcStatRes.GetInfo().GetId(), dstStatRes.GetInfo().GetId()) {
+			log.Debug().Interface("src", src).Interface("dst", dst).Msg("cross storage move")
+			w.WriteHeader(http.StatusBadGateway)
+			b, err := errors.Marshal(http.StatusBadGateway, "cross storage moves are not supported, use copy instead", "", "")
+			errors.HandleWebdavError(&log, w, b, err)
+			return
+		}
+		// delete existing tree
+		delRes, err := client.Delete(ctx, &provider.DeleteRequest{Ref: existing})
+		if err != nil {
+			log.Error().Err(err).Msg("error sending grpc delete request")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if delRes.Status.Code != rpc.Code_CODE_OK && delRes.Status.Code != rpc.Code_CODE_NOT_FOUND {
+			errors.HandleErrorStatus(&log, w, delRes.Status)
+			return
+		}
+		mReq.Opaque = nil
+		mRes, err = client.Move(ctx, mReq)
+		if err != nil {
+			log.Error().Err(err).Msg("error sending move grpc request")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 	}
 
 	if mRes.Status.Code != rpc.Code_CODE_OK {

@@ -59,12 +59,12 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/movetx"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/permissions"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/revisioncleanup"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/tree/propagator"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/usermapper"
-	"github.com/opencloud-eu/reva/v3/pkg/storage/utils/templates"
 	"github.com/opencloud-eu/reva/v3/pkg/utils"
 )
 
@@ -87,8 +87,10 @@ type Blobstore interface {
 	Delete(node *node.Node) error
 }
 
+// Watcher picks up changes on disk and scans them through the tree.
 type Watcher interface {
-	Watch(path string)
+	// Watch watches path until ctx is done, and returns then.
+	Watch(ctx context.Context, path string)
 }
 
 type IDResolver interface {
@@ -99,6 +101,8 @@ type scanItem struct {
 	Path          string
 	Recurse       bool
 	RefreshParent bool
+	// reloaded remembers the nodes whose metadata cache a walk reloaded already. Nil outside of a walk.
+	reloaded *reloadedNodes
 }
 
 // Tree manages a hierarchical tree
@@ -126,8 +130,19 @@ type Tree struct {
 	// deletes old revisions after a change on disk created a new one, disabled without a strategy
 	revisionsCleanup *revisioncleanup.Service
 
+	// sets the xattrs the restore of a revision keeps, xattr.Set when nil (see setXattr)
+	xattrSet func(path, name string, value []byte) error
+
 	es  events.Stream
 	log *zerolog.Logger
+
+	moves *movetx.Engine
+
+	// ctx ends the watcher and the assimilation workers, see Shutdown
+	ctx    context.Context
+	cancel context.CancelFunc
+	// watcherDone is closed when the watcher has returned, nil without a watcher
+	watcherDone chan struct{}
 }
 
 // PermissionCheckFunc defined a function used to check resource permissions
@@ -136,6 +151,7 @@ type PermissionCheckFunc func(rp *provider.ResourcePermissions) bool
 // New returns a new instance of Tree
 func New(lu node.PathLookup, bs node.Blobstore, um usermapper.Mapper, trashbin *trashbin.Trashbin, permissions permissions.Permissions, o *options.Options, es events.Stream, cache *idcache.IDCache, log *zerolog.Logger) (*Tree, error) {
 	scanQueue := make(chan scanItem)
+	ctx, cancel := context.WithCancel(context.Background())
 
 	t := &Tree{
 		lookup:     lu.(*lookup.Lookup),
@@ -149,15 +165,22 @@ func New(lu node.PathLookup, bs node.Blobstore, um usermapper.Mapper, trashbin *
 		propagator:  propagator.New(lu, &o.Options, log),
 		scanQueue:   scanQueue,
 		scanDebouncer: NewScanDebouncer(o.ScanDebounceDelay, func(item scanItem) {
-			scanQueue <- item
+			select {
+			case scanQueue <- item:
+			case <-ctx.Done():
+			}
 		}),
 		assimilationFailures: assimilation.NewFailures(),
 		es:                   es,
 		log:                  log,
 		Ignorer:              ignore.NewIgnorer(o, log),
+		ctx:                  ctx,
+		cancel:               cancel,
 	}
 	t.idResolver = t.lookup
 	t.assimilateFunc = t.assimilate
+	t.moves = movetx.New(filepath.Join(o.Root, "moves"), filepath.Join(o.Root, "locks", "moves"), t, log)
+	t.moves.SetSpaceLocker(movetx.ExclusiveSpaceLocker(movetx.NewSpaceLocks(movetx.SpaceLocksDir(o.Root), movetx.DefaultSpaceLockTimeout)))
 	// The tree creates the revision cleanup itself, as assimilation needs it for
 	// revisions created from changes on disk, and the watcher started below may
 	// assimilate right away. posix.New passes the same instance (with the same background
@@ -173,7 +196,14 @@ func New(lu node.PathLookup, bs node.Blobstore, um usermapper.Mapper, trashbin *
 	started := false
 	defer func() {
 		if !started {
-			_ = revisionsCleanup.Shutdown(context.Background())
+			// also stops the watcher, if it was started already, and waits for it: a watcher that is still starting
+			// could otherwise stop the inotifywait of a new watcher for the same path, see stopStaleInotifywaits
+			if err := t.Shutdown(context.Background()); err != nil {
+				log.Error().Err(err).Msg("could not stop the watcher after a failed setup of the tree")
+			}
+			if err := revisionsCleanup.Shutdown(context.Background()); err != nil {
+				log.Error().Err(err).Msg("could not stop the revision cleanup after a failed setup of the tree")
+			}
 		}
 	}()
 	if err := t.checkStorage(); err != nil {
@@ -204,7 +234,7 @@ func New(lu node.PathLookup, bs node.Blobstore, um usermapper.Mapper, trashbin *
 				return nil, err
 			}
 		case "natswatcher":
-			t.watcher, err = natswatcher.New(context.TODO(), t, o.NatsWatcher, o.WatchRoot, log)
+			t.watcher, err = natswatcher.New(t, o.NatsWatcher, o.WatchRoot, log)
 			if err != nil {
 				return nil, err
 			}
@@ -219,12 +249,16 @@ func New(lu node.PathLookup, bs node.Blobstore, um usermapper.Mapper, trashbin *
 		if o.ScanDebounceDelay == 0 {
 			log.Warn().Msg("'scan_debounce_delay' is set to 0. This is not recommended for production setups.")
 		}
-		go t.watcher.Watch(watchPath)
+		t.watcherDone = make(chan struct{})
+		go func() {
+			defer close(t.watcherDone)
+			t.watcher.Watch(t.ctx, watchPath)
+		}()
 		go t.workScanQueue()
 	}
 	if o.ScanFS {
 		// warmup the cache for all space roots right away so clients and migrations don't get confused when starting with a cold cache
-		err := t.warmupSpaceRootCache(o)
+		err := t.warmupSpaceRootCache()
 		if err != nil {
 			return nil, errors.Wrap(err, "error warming up space root cache")
 		}
@@ -251,26 +285,11 @@ func New(lu node.PathLookup, bs node.Blobstore, um usermapper.Mapper, trashbin *
 	return t, nil
 }
 
-func (t *Tree) warmupSpaceRootCache(options *options.Options) error {
-	personalRoot := filepath.Clean(filepath.Join(options.Root, templates.Base(options.PersonalSpacePathTemplate)))
-	projectRoot := filepath.Clean(filepath.Join(options.Root, templates.Base(options.GeneralSpacePathTemplate)))
-
-	var paths []string
-	personalEntries, err := os.ReadDir(personalRoot)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return errors.Wrap(err, "could not read personal space root directory")
+func (t *Tree) warmupSpaceRootCache() error {
+	paths, err := t.Ignorer.SpaceRoots()
+	if err != nil {
+		return errors.Wrap(err, "could not read the space root directories")
 	}
-	for _, entry := range personalEntries {
-		paths = append(paths, filepath.Join(personalRoot, entry.Name()))
-	}
-	projectEntries, err := os.ReadDir(projectRoot)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return errors.Wrap(err, "could not read project space root directory")
-	}
-	for _, entry := range projectEntries {
-		paths = append(paths, filepath.Join(projectRoot, entry.Name()))
-	}
-
 	for _, path := range paths {
 		spaceID, _, _, _, err := t.lookup.MetadataBackend().IdentifyPath(context.TODO(), path)
 		if err != nil {
@@ -327,7 +346,7 @@ func (t *Tree) checkStorage() error {
 	if string(val) != string(attrVal) {
 		return errors.New("extended attribute mismatch")
 	}
-	return nil
+	return t.checkACLs(t.options.Root, xattr.Set)
 }
 
 func (t *Tree) PublishEvent(ev interface{}) {
@@ -352,6 +371,10 @@ func (t *Tree) Setup() error {
 		return err
 	}
 
+	if err := t.moves.Recover(context.Background()); err != nil {
+		t.log.Error().Err(err).Msg("could not recover all moves that stopped in the middle, retrying later")
+	}
+	t.moves.RecoverEvery(movetx.RecoveryInterval)
 	return nil
 }
 
@@ -464,111 +487,11 @@ func (t *Tree) CreateDir(ctx context.Context, n *node.Node) (err error) {
 	return t.Propagate(ctx, n, 0)
 }
 
-// Move replaces the target with the source
-func (t *Tree) Move(ctx context.Context, oldNode *node.Node, newNode *node.Node) (err error) {
-	ctx, span := tracer.Start(ctx, "Move")
-	defer span.End()
+var _ movetx.HookSetter = &Tree{}
 
-	if oldNode.SpaceID != newNode.SpaceID {
-		// WebDAV RFC https://www.rfc-editor.org/rfc/rfc4918#section-9.9.4 says to use
-		// > 502 (Bad Gateway) - This may occur when the destination is on another
-		// > server and the destination server refuses to accept the resource.
-		// > This could also occur when the destination is on another sub-section
-		// > of the same server namespace.
-		// but we only have a not supported error
-		return errtypes.NotSupported("cannot move across spaces")
-	}
-	// if target exists delete it without trashing it
-	if newNode.Exists {
-		// TODO make sure all children are deleted
-		if err := os.RemoveAll(newNode.InternalPath()); err != nil {
-			return errors.Wrap(err, "posixfs: Move: error deleting target node "+newNode.ID)
-		}
-	}
-	oldParent := oldNode.ParentPath()
-	newParent := newNode.ParentPath()
-	if newNode.ID == "" {
-		newNode.ID = oldNode.ID
-	}
-
-	_, subspan := tracer.Start(ctx, "os.Rename")
-	// rename node
-	err = os.Rename(
-		filepath.Join(oldParent, oldNode.Name),
-		filepath.Join(newParent, newNode.Name),
-	)
-	if err != nil {
-		return errors.Wrap(err, "posixfs: could not move child")
-	}
-	subspan.End()
-
-	_, subspan = tracer.Start(ctx, "update id cache and attributes")
-	// update the id cache
-	// invalidate old tree
-	err = t.lookup.IDCache.DeleteByPath(ctx, filepath.Join(oldNode.ParentPath(), oldNode.Name))
-	if err != nil {
-		return err
-	}
-	if err := t.lookup.CacheID(ctx, newNode.SpaceID, newNode.ID, filepath.Join(newNode.ParentPath(), newNode.Name)); err != nil {
-		t.log.Error().Err(err).Str("spaceID", newNode.SpaceID).Str("id", newNode.ID).Str("path", filepath.Join(newNode.ParentPath(), newNode.Name)).Msg("could not cache id")
-	}
-
-	// update target parentid and name
-	attribs := node.Attributes{}
-	attribs.SetString(prefixes.ParentidAttr, newNode.ParentID)
-	attribs.SetString(prefixes.NameAttr, newNode.Name)
-	if err := newNode.SetXattrsWithContext(ctx, attribs); err != nil {
-		return errors.Wrap(err, "posixfs: could not update node attributes")
-	}
-
-	subspan.End()
-
-	// A pure rename within the same parent must not change treesize accounting.
-	if oldNode.ParentID == newNode.ParentID {
-		err = t.Propagate(ctx, newNode, 0)
-		if err != nil {
-			t.log.Error().Err(err).Str("path", newNode.InternalPath()).Msg("could not propagate size changes for renamed node")
-		}
-	} else {
-		// the size diff is the current treesize or blobsize of the old/source node
-		var sizeDiff int64
-		if oldNode.IsDir(ctx) {
-			treeSize, err := oldNode.GetTreeSize(ctx)
-			if err != nil {
-				return err
-			}
-			sizeDiff = int64(treeSize)
-		} else {
-			sizeDiff = oldNode.Blobsize
-		}
-
-		_, subspan = tracer.Start(ctx, "propagate size changes")
-		err = t.Propagate(ctx, oldNode, -sizeDiff)
-		if err != nil {
-			// log error but continue anyway. The move itself was successful and the treesize will self-heal during the next fs scan
-			t.log.Error().Err(err).Str("path", oldNode.InternalPath()).Msg("could not propagate size changes for old node")
-		}
-		err = t.Propagate(ctx, newNode, sizeDiff)
-		if err != nil {
-			// log error but continue anyway. The move itself was successful and the treesize will self-heal during the next fs scan
-			t.log.Error().Err(err).Str("path", newNode.InternalPath()).Msg("could not propagate size changes for new node")
-		}
-		subspan.End()
-	}
-
-	if oldNode.IsDir(ctx) {
-		go func() {
-			_, subspan = tracer.Start(ctx, "warmup id cache for moved subtree")
-			// update id cache for the moved subtree.
-			err = t.WarmupIDCache(filepath.Join(newNode.ParentPath(), newNode.Name), false, false)
-			if err != nil {
-				t.log.Error().Err(err).Str("path", filepath.Join(newNode.ParentPath(), newNode.Name)).Msg("failed to warmup id cache for moved subtree")
-			}
-			subspan.End()
-		}()
-	}
-
-	return nil
+// SetMoveHook sets the hook that is called before each step of a move, see movetx.Hook.
+func (t *Tree) SetMoveHook(h movetx.Hook) {
+	t.moves.SetHook(h)
 }
 
 // ListFolder lists the content of a folder node
@@ -795,6 +718,26 @@ func (t *Tree) Delete(ctx context.Context, n *node.Node) error {
 func (t *Tree) Propagate(ctx context.Context, n *node.Node, sizeDiff int64) (err error) {
 	// We do not propagate size diffs here but rely on the assimilation to take care of the tree sizes instead
 	return t.propagator.Propagate(ctx, n, sizeDiff)
+}
+
+// Shutdown stops the watcher and the assimilation workers, and waits for the watcher to return, at most until ctx is
+// done. Changes on disk are no longer picked up afterwards. See https://github.com/opencloud-eu/reva/issues/1109
+//
+// It does not wait for work that is already running: the handling of events the watcher has passed on, assimilations
+// in progress, and what they start in the background, e.g. the id cache warmup of a moved directory or the copy of a
+// revision. That work may still finish after Shutdown has returned, or it is cut off when the process exits.
+func (t *Tree) Shutdown(ctx context.Context) error {
+	t.cancel()
+	t.moves.Close()
+	if t.watcherDone == nil {
+		return nil
+	}
+	select {
+	case <-t.watcherDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // WriteBlob writes a blob to the blobstore

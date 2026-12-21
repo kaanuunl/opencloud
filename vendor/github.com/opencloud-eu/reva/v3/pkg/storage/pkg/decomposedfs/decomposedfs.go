@@ -24,6 +24,7 @@ package decomposedfs
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"math"
@@ -56,6 +57,7 @@ import (
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/lookup"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/metadata/prefixes"
+	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/movetx"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/node"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/options"
 	"github.com/opencloud-eu/reva/v3/pkg/storage/pkg/decomposedfs/permissions"
@@ -119,6 +121,8 @@ type Decomposedfs struct {
 	groupSpaceIndex *spaceidindex.Index
 	mailSpaceIndex  *spaceidindex.Index
 	spaceTypeIndex  *spaceidindex.Index
+
+	spaceLocks *movetx.SpaceLocks
 
 	log *zerolog.Logger
 }
@@ -256,7 +260,11 @@ func New(o *options.Options, aspects aspects.Aspects, log *zerolog.Logger) (stor
 		groupSpaceIndex:  groupSpaceIndex,
 		mailSpaceIndex:   mailSpaceIndex,
 		spaceTypeIndex:   spaceTypeIndex,
+		spaceLocks:       movetx.NewSpaceLocks(movetx.SpaceLocksDir(o.Root), movetx.DefaultSpaceLockTimeout),
 		log:              log,
+	}
+	if fs.revisionsCleanup != nil {
+		fs.revisionsCleanup.SetSpaceLocker(fs.lockSpace)
 	}
 	if err = fs.trashbin.Setup(fs); err != nil {
 		return nil, err
@@ -313,6 +321,12 @@ func (fs *Decomposedfs) handleRevisionEvent(ctx context.Context, event events.Ev
 			sublog.Error().Err(err).Msg("Failed to get node")
 			return
 		}
+		unlockSpace, err := fs.lockSpace(n.SpaceID)
+		if err != nil {
+			sublog.Error().Err(err).Msg("Failed to lock the space")
+			return
+		}
+		defer unlockSpace()
 
 		var deleteErr error
 		if ev.Timestamp == nil {
@@ -345,8 +359,12 @@ func (fs *Decomposedfs) WithDisabledSpaces() storage.FS {
 
 // Shutdown shuts down the storage
 func (fs *Decomposedfs) Shutdown(ctx context.Context) error {
+	// stop the background work of the tree first, e.g. the posix watcher, whose assimilation can create revisions, so
+	// that it picks up no new changes. An assimilation that is already running may still create a revision after the
+	// revision cleanup has stopped: its cleanup then waits for the next change of the node.
+	treeErr := fs.tp.Shutdown(ctx)
 	// stop the background revision cleanup workers, see revisioncleanup.Service.Shutdown
-	return fs.revisionsCleanup.Shutdown(ctx)
+	return stderrors.Join(treeErr, fs.revisionsCleanup.Shutdown(ctx))
 }
 
 // Capabilities declares decomposedfs fully writeable, stated explicitly so it is
@@ -495,6 +513,12 @@ func (fs *Decomposedfs) GetPathByID(ctx context.Context, id *provider.ResourceId
 
 // CreateDir creates the specified directory
 func (fs *Decomposedfs) CreateDir(ctx context.Context, ref *provider.Reference) (_ *storage.CreateDirResult, err error) {
+	unlockSpace, lockErr := fs.lockSpaces(ref)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlockSpace()
+
 	ctx, span := tracer.Start(ctx, "CreateDir")
 	defer span.End()
 
@@ -559,6 +583,12 @@ func (fs *Decomposedfs) CreateDir(ctx context.Context, ref *provider.Reference) 
 
 // TouchFile as defined in the storage.FS interface
 func (fs *Decomposedfs) TouchFile(ctx context.Context, ref *provider.Reference, markprocessing bool, mtime string) (*storage.TouchFileResult, error) {
+	unlockSpace, lockErr := fs.lockSpaces(ref)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlockSpace()
+
 	ctx, span := tracer.Start(ctx, "TouchFile")
 	defer span.End()
 	parentRef := &provider.Reference{
@@ -655,8 +685,8 @@ func (fs *Decomposedfs) Move(ctx context.Context, oldRef, newRef *provider.Refer
 	if newNode, err = fs.lu.NodeFromResource(ctx, newRef); err != nil {
 		return nil, err
 	}
-	if newNode.Exists {
-		return nil, errtypes.AlreadyExists(filepath.Join(newNode.ParentID, newNode.Name))
+	if err := fs.checkDestination(ctx, oldNode, newNode, newRef); err != nil {
+		return nil, err
 	}
 
 	nrp, err := fs.p.AssemblePermissions(ctx, newNode)
@@ -680,16 +710,69 @@ func (fs *Decomposedfs) Move(ctx context.Context, oldRef, newRef *provider.Refer
 	// Set space owner in context
 	storagespace.ContextSetSpaceOwner(ctx, newNode.SpaceOwnerOrManager(ctx))
 
-	// check lock on source
-	if err := oldNode.CheckLock(ctx); err != nil {
+	if err := fs.checkSource(ctx, oldNode, oldRef); err != nil {
 		return nil, err
-	}
-	if oldNode.IsProcessing(ctx) {
-		return nil, errtypes.ResourceProcessing(oldRef.String())
 	}
 
-	if err := fs.tp.Move(ctx, oldNode, newNode); err != nil {
+	crossSpace := oldNode.SpaceID != newNode.SpaceID
+	var exclusive []string
+	if crossSpace {
+		exclusive = []string{oldNode.SpaceID}
+		if !orp.Delete {
+			f, _ := storagespace.FormatReference(oldRef)
+			return nil, errtypes.PermissionDenied(f)
+		}
+		parentAllowsDelete := func(parentPerms *provider.ResourcePermissions) bool {
+			return parentPerms.GetDelete()
+		}
+		if err := fs.checkParentPermission(ctx, oldNode, oldRef, parentAllowsDelete); err != nil {
+			return nil, err
+		}
+		if err := fs.checkMovableAcrossSpaces(ctx, oldNode, newNode); err != nil {
+			return nil, err
+		}
+		if stager, ok := fs.tp.(moveStager); ok {
+			st, err := stager.StageMove(ctx, oldNode, newNode)
+			if err != nil {
+				return nil, err
+			}
+			if st != nil {
+				defer st.Discard(context.WithoutCancel(ctx))
+				ctx = movetx.ContextWithStage(ctx, st)
+			}
+		}
+	}
+	unlock, err := fs.spaceLocks.Lock(exclusive, []string{oldNode.SpaceID, newNode.SpaceID})
+	if err != nil {
 		return nil, err
+	}
+	defer func() { _ = unlock() }()
+
+	if oldNode, err = fs.relookup(ctx, oldRef, oldNode); err != nil {
+		return nil, err
+	}
+	if err := fs.checkSource(ctx, oldNode, oldRef); err != nil {
+		return nil, err
+	}
+	if newNode, err = fs.lu.NodeFromResource(ctx, newRef); err != nil {
+		return nil, err
+	}
+	if err := fs.checkDestination(ctx, oldNode, newNode, newRef); err != nil {
+		return nil, err
+	}
+	if crossSpace {
+		if err := fs.checkMovableAcrossSpaces(ctx, oldNode, newNode); err != nil {
+			return nil, err
+		}
+	}
+
+	unshared, err := fs.tp.Move(ctx, oldNode, newNode)
+	if err != nil {
+		return nil, err
+	}
+	unsharedAt := time.Now()
+	for _, id := range unshared {
+		id.StorageId = oldRef.GetResourceId().GetStorageId()
 	}
 
 	log := appctx.GetLogger(ctx)
@@ -709,6 +792,8 @@ func (fs *Decomposedfs) Move(ctx context.Context, oldRef, newRef *provider.Refer
 		SpaceOwner:   newNode.SpaceOwnerOrManager(ctx),
 		OldReference: oldResolved,
 		NewReference: newResolved,
+		UnsharedIDs:  unshared,
+		UnsharedAt:   unsharedAt,
 	}, nil
 }
 
@@ -853,6 +938,12 @@ func (fs *Decomposedfs) ListFolder(ctx context.Context, ref *provider.Reference,
 
 // AddLabel adds a favorite
 func (fs *Decomposedfs) AddLabel(ctx context.Context, ref *provider.Reference, uid *user.UserId, label string) error {
+	unlockSpace, lockErr := fs.lockSpaces(ref)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlockSpace()
+
 	if label != "favorite" {
 		return errtypes.BadRequest("unsupported label: " + label)
 	}
@@ -880,6 +971,12 @@ func (fs *Decomposedfs) AddLabel(ctx context.Context, ref *provider.Reference, u
 
 // RemoveLabel removes a favorite
 func (fs *Decomposedfs) RemoveLabel(ctx context.Context, ref *provider.Reference, uid *user.UserId, label string) error {
+	unlockSpace, lockErr := fs.lockSpaces(ref)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlockSpace()
+
 	if label != "favorite" {
 		return errtypes.BadRequest("unsupported label: " + label)
 	}
@@ -907,6 +1004,12 @@ func (fs *Decomposedfs) RemoveLabel(ctx context.Context, ref *provider.Reference
 
 // Delete deletes the specified resource
 func (fs *Decomposedfs) Delete(ctx context.Context, ref *provider.Reference) (dr *storage.DeleteResult, err error) {
+	unlockSpace, lockErr := fs.lockSpaces(ref)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlockSpace()
+
 	ctx, span := tracer.Start(ctx, "Delete")
 	defer span.End()
 	var node *node.Node
@@ -1081,6 +1184,12 @@ func (fs *Decomposedfs) GetLock(ctx context.Context, ref *provider.Reference) (*
 
 // SetLock puts a lock on the given reference
 func (fs *Decomposedfs) SetLock(ctx context.Context, ref *provider.Reference, lock *provider.Lock) (*storage.SetLockResult, error) {
+	unlockSpace, lockErr := fs.lockSpaces(ref)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlockSpace()
+
 	ctx, span := tracer.Start(ctx, "SetLock")
 	defer span.End()
 	node, err := fs.lu.NodeFromResource(ctx, ref)
@@ -1117,6 +1226,12 @@ func (fs *Decomposedfs) SetLock(ctx context.Context, ref *provider.Reference, lo
 
 // RefreshLock refreshes an existing lock on the given reference
 func (fs *Decomposedfs) RefreshLock(ctx context.Context, ref *provider.Reference, lock *provider.Lock, existingLockID string) error {
+	unlockSpace, lockErr := fs.lockSpaces(ref)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlockSpace()
+
 	ctx, span := tracer.Start(ctx, "RefreshLock")
 	defer span.End()
 	if lock.LockId == "" {
@@ -1149,6 +1264,12 @@ func (fs *Decomposedfs) RefreshLock(ctx context.Context, ref *provider.Reference
 
 // Unlock removes an existing lock from the given reference
 func (fs *Decomposedfs) Unlock(ctx context.Context, ref *provider.Reference, lock *provider.Lock) (*storage.UnlockResult, error) {
+	unlockSpace, lockErr := fs.lockSpaces(ref)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlockSpace()
+
 	ctx, span := tracer.Start(ctx, "Unlock")
 	defer span.End()
 	if lock.LockId == "" {
@@ -1224,6 +1345,12 @@ func (fs *Decomposedfs) ListRecycle(ctx context.Context, space *provider.Referen
 // The relativePath is the path is the path relative to the recycle item in case a child should be restored
 // The restoreRef is the reference where the item should be restored to
 func (fs *Decomposedfs) RestoreRecycleItem(ctx context.Context, space *provider.Reference, key, relativePath string, restoreRef *provider.Reference) (*storage.RestoreRecycleItemResult, error) {
+	unlockSpace, lockErr := fs.lockSpaces(space, restoreRef)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlockSpace()
+
 	_, span := tracer.Start(ctx, "RestoreRecycleItem")
 	defer span.End()
 
@@ -1285,6 +1412,12 @@ func (fs *Decomposedfs) RestoreRecycleItem(ctx context.Context, space *provider.
 }
 
 func (fs *Decomposedfs) PurgeRecycleItem(ctx context.Context, space *provider.Reference, key, relativePath string) error {
+	unlockSpace, lockErr := fs.lockSpaces(space)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlockSpace()
+
 	_, span := tracer.Start(ctx, "PurgeRecycleItem")
 	defer span.End()
 
@@ -1322,6 +1455,12 @@ func (fs *Decomposedfs) PurgeRecycleItem(ctx context.Context, space *provider.Re
 }
 
 func (fs *Decomposedfs) EmptyRecycle(ctx context.Context, space *provider.Reference) error {
+	unlockSpace, lockErr := fs.lockSpaces(space)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlockSpace()
+
 	_, span := tracer.Start(ctx, "EmptyRecycle")
 	defer span.End()
 

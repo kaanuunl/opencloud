@@ -320,7 +320,7 @@ func (m *mgr) getByToken(ctx context.Context, token string) (*ocm.Share, error) 
 			return share, nil
 		}
 	}
-	return nil, errtypes.NotFound(token)
+	return nil, errtypes.NotFound("share with the given token not found")
 }
 
 func (m *mgr) getByID(ctx context.Context, id *ocm.ShareId) (*ocm.Share, error) {
@@ -357,6 +357,33 @@ func (m *mgr) DeleteShare(ctx context.Context, user *userpb.User, ref *ocm.Share
 		}
 	}
 	return errtypes.NotFound(ref.String())
+}
+
+func (m *mgr) DeleteSharesOf(ctx context.Context, ids []*provider.ResourceId, until *typespb.Timestamp) ([]*ocm.Share, error) {
+	m.Lock()
+	defer m.Unlock()
+
+	if err := m.load(); err != nil {
+		return nil, err
+	}
+
+	var removed []*ocm.Share
+	for id, s := range m.model.Shares {
+		if until != nil && s.GetCtime() != nil && utils.TSToTime(s.GetCtime()).After(utils.TSToTime(until)) {
+			continue
+		}
+		for _, rid := range ids {
+			if utils.ResourceIDEqual(rid, s.GetResourceId()) {
+				removed = append(removed, s)
+				delete(m.model.Shares, id)
+				break
+			}
+		}
+	}
+	if len(removed) == 0 {
+		return nil, nil
+	}
+	return removed, m.save()
 }
 
 func sharesEqual(ref *ocm.ShareReference, s *ocm.Share) bool {

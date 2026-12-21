@@ -145,6 +145,12 @@ func New(o *options.Options, stream events.Stream, cache, historyCache *idcache.
 	}
 	posixLog := log.With().Str("driver", "posix").Logger()
 	log = &posixLog
+	switch err := o.ValidateSpacePathTemplates(); {
+	case errors.Is(err, options.ErrDeprecatedSpacePathTemplate):
+		log.Warn().Err(err).Msg("DEPRECATED: the space path templates match every directory in the storage root, this stops working with the next major release")
+	case err != nil:
+		return nil, err
+	}
 
 	fs := &posixFS{}
 	var um usermapper.Mapper
@@ -215,8 +221,13 @@ func New(o *options.Options, stream events.Stream, cache, historyCache *idcache.
 
 	dfs, err := decomposedfs.New(&o.Options, aspects, log)
 	if err != nil {
-		// the tree already started the revision cleanup, stop its workers again
-		_ = tp.RevisionsCleanup().Shutdown(context.Background())
+		// the tree already started the revision cleanup and the watcher, stop them again
+		if err := tp.Shutdown(context.Background()); err != nil {
+			log.Error().Err(err).Msg("could not stop the tree after a failed setup")
+		}
+		if err := tp.RevisionsCleanup().Shutdown(context.Background()); err != nil {
+			log.Error().Err(err).Msg("could not stop the revision cleanup after a failed setup")
+		}
 		return nil, err
 	}
 
@@ -302,6 +313,12 @@ func (fs *posixFS) CleanupRevisionsUnchecked(ctx context.Context, req revisioncl
 // WarmupIDCache allows triggering a posix fs scan and id cache warmup manually.
 func (fs *posixFS) WarmupIDCache(root string, assimilate, onlyDirty bool) error {
 	return fs.tree.WarmupIDCache(root, assimilate, onlyDirty)
+}
+
+// ReplacesOnMove reports whether the wrapped driver's Move replaces an existing destination.
+func (fs *posixFS) ReplacesOnMove() bool {
+	r, ok := fs.FS.(storage.MoveReplacer)
+	return ok && r.ReplacesOnMove()
 }
 
 // PrepareCreatesNode reports whether the wrapped driver's PrepareUpload creates a

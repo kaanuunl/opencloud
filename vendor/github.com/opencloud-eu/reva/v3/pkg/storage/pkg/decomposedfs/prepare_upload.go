@@ -45,6 +45,12 @@ func (fs *Decomposedfs) PrepareCreatesNode() bool {
 // never marked. Readers get either the old or the new content, and an interrupted upload
 // leaves no processing mark that nothing would ever remove.
 func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Reference, sessionID string, info storage.UploadInfo) (*storage.PrepareUploadResult, error) {
+	unlockSpace, lockErr := fs.lockSpaces(ref)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlockSpace()
+
 	ctx, span := tracer.Start(ctx, "PrepareUpload")
 	defer span.End()
 
@@ -141,8 +147,12 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 		}
 	}
 
-	var unlock metadata.UnlockFunc
-	if create {
+	var (
+		unlock metadata.UnlockFunc
+		old    *node.Node
+	)
+	switch {
+	case create:
 		// Before the node exists: an upload interrupted while its blob is written
 		// must not leave a node without metadata behind, which blocks the name.
 		if inline {
@@ -157,7 +167,19 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 			return nil, err
 		}
 		purge = true
-	} else {
+	case info.NodeExisted:
+		// read under the lock we take: an unlocked read of a cold cache entry waits for that lock
+		var unlockOld metadata.UnlockFunc
+		old, unlockOld, err = node.LockAndReadNode(ctx, fs.lu, n.SpaceID, n.ID, "", false, n.SpaceRoot, false)
+		if err != nil {
+			return nil, errors.Wrap(err, "PrepareUpload: failed to read existing node")
+		}
+		n.SetLockHeld(true)
+		unlock = func() error {
+			n.SetLockHeld(false)
+			return unlockOld()
+		}
+	default:
 		unlock, err = fs.lu.MetadataBackend().Lock(n)
 		if err != nil {
 			return nil, err
@@ -204,15 +226,10 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 	}()
 
 	var (
-		old         *node.Node
 		overwrite   bool
 		oldBlobsize int64
 	)
 	if info.NodeExisted {
-		old, err = node.ReadNode(ctx, fs.lu, n.SpaceID, n.ID, "", false, nil, false)
-		if err != nil {
-			return nil, errors.Wrap(err, "PrepareUpload: failed to read existing node")
-		}
 		overwrite = old.BlobID != ""
 		oldBlobsize = old.Blobsize
 	}
@@ -236,7 +253,7 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 			return nil, err
 		}
 
-		if info.IfMatch != "" && info.IfMatch != oldEtag {
+		if info.IfMatch != "" && info.IfMatch != "*" && info.IfMatch != oldEtag {
 			return nil, errtypes.Aborted("etag mismatch")
 		}
 		if info.IfNoneMatch != "" {
@@ -425,6 +442,12 @@ func removeRevision(ctx context.Context, lu node.PathLookup, revisionNode *node.
 // When the node metadata has become unreadable the ids recorded in info are used to release
 // its quota, and to remove the node if the upload created it.
 func (fs *Decomposedfs) RollbackUpload(ctx context.Context, ref *provider.Reference, sessionID string, info storage.RollbackInfo) error {
+	unlockSpace, lockErr := fs.lockSpaces(ref)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlockSpace()
+
 	n, err := fs.lu.NodeFromResource(ctx, ref)
 	if err != nil {
 		if !errors.Is(err, node.ErrMissingParentID) {
